@@ -13,8 +13,10 @@ import torch.nn.functional as F
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
+from fla.ops.simple_gla import chunk_simple_gla
 from torch import nn
 
+from halo.env import env_flag
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -75,6 +77,20 @@ def _resolve_row_layout(seq_idx: torch.Tensor) -> _RowLayout:
 _row_layout = TensorMemo(_resolve_row_layout)
 
 
+def _resolve_cu_seqlens(seq_idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Every document's bounds over the flattened ``[batch * length]`` tokens, on the device and on the host."""
+    lengths = [length for row in _row_layout(seq_idx).lengths_per_row for length in row]
+    on_host = F.pad(torch.tensor(lengths, dtype=torch.long).cumsum(0), (1, 0))
+    return on_host.to(seq_idx.device, non_blocking=True), on_host
+
+
+_row_cu_seqlens = TensorMemo(_resolve_cu_seqlens)
+
+
+def uses_fla_mamba_scan() -> bool:
+    return env_flag("HALO_NEMOTRON_FLA_SCAN", True)
+
+
 def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
     """Upstream's chunk scan, with the state contractions per group, as a group's heads share B and C and upstream
     copies them per head. Letters as upstream's: batch, chunk, l and s positions in a chunk, head, p head_dim, n state;
@@ -130,6 +146,40 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
 
     output = (y_diag + y_off).reshape(batch, -1, heads, head_dim) + residual
     return (output[:, :length] if pad_size > 0 else output), final_state
+
+
+def _fla_chunk_scan(
+    hidden_states, dt, A, B, C, D, dt_bias, dt_softplus, dt_limit, cu_seqlens=None, compute_dtype=torch.float32
+):
+    """The same scan as fla's simple GLA, ``o_t = sum_{s<=t} (q_t . k_s) exp(G_t - G_s) v_s`` with ``q = C``,
+    ``k = B`` per head, ``v = dt x``, ``g = A dt``, plus ``D x``; dt rounded as ``_grouped_chunk_scan`` rounds it.
+    ``cu_seqlens`` (device, host) scans each document of the flattened rows from a zero state. No state in or out."""
+    batch, length, heads, head_dim = hidden_states.shape
+    heads_per_group = heads // B.shape[2]
+
+    dt = dt + dt_bias.to(dt.dtype)
+    if dt_softplus:
+        dt = F.softplus(dt)
+    dt = torch.clamp(dt, min=dt_limit[0], max=dt_limit[1]).float()
+
+    hidden_states = hidden_states.float()
+    # fla's state kernels take one key head per value head.
+    q = C.to(compute_dtype).repeat_interleave(heads_per_group, dim=2)
+    k = B.to(compute_dtype).repeat_interleave(heads_per_group, dim=2)
+    v = (hidden_states * dt[..., None]).to(compute_dtype)
+    g = A.float() * dt
+    if cu_seqlens is not None:
+        q, k, v, g = (tensor.flatten(0, 1)[None] for tensor in (q, k, v, g))
+    output, _ = chunk_simple_gla(
+        q,
+        k,
+        v,
+        g=g,
+        scale=1.0,
+        cu_seqlens=None if cu_seqlens is None else cu_seqlens[0],
+        cu_seqlens_cpu=None if cu_seqlens is None else cu_seqlens[1],
+    )
+    return output.float().reshape(batch, length, heads, head_dim) + D[..., None] * hidden_states
 
 
 def _split_documents(tensor: torch.Tensor, lengths_per_row: tuple[tuple[int, ...], ...]) -> list[torch.Tensor]:
@@ -191,12 +241,18 @@ def _document_chunk_scan(
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
         layout = None if seq_idx is None else _row_layout(seq_idx)
-        if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
-            if initial_states is not None or return_final_states:
-                raise ValueError(
-                    "A row holding several documents has no one state to carry through a cache; seq_idx marks "
-                    "training rows, which take none."
-                )
+        packed = layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]
+        if packed and (initial_states is not None or return_final_states):
+            raise ValueError(
+                "A row holding several documents has no one state to carry through a cache; seq_idx marks "
+                "training rows, which take none."
+            )
+        if initial_states is None and not return_final_states and hidden_states.is_cuda and uses_fla_mamba_scan():
+            del scan_arguments["chunk_size"]
+            return _fla_chunk_scan(
+                hidden_states, dt, A, B, C, cu_seqlens=_row_cu_seqlens(seq_idx) if packed else None, **scan_arguments
+            )
+        if packed:
             return _scan_documents(layout, hidden_states, dt, A, B, C, initial_states=None, **scan_arguments)
         output, final_state = _grouped_chunk_scan(
             hidden_states, dt, A, B, C, initial_states=initial_states, **scan_arguments
