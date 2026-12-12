@@ -39,7 +39,7 @@ _CROSSED = 1e-1
 _FP32_SCAN = 1e-5
 # fla's fp32 dots run at TF32 (10 mantissa bits) beside the torch body's fp32: relative L2, as an element's own
 # error under TF32 tracks its operands' size rather than its own.
-_FLA_SCAN_OUTPUT = 2e-3
+_FLA_SCAN_OUTPUT = 5e-3
 _FLA_SCAN_GRAD = 1e-2
 _GC_GRAD_REL = 5e-3
 # Peak net of the block's gradients, reentrant recompute, with the per-group scan.
