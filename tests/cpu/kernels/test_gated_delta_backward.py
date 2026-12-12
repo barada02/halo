@@ -261,7 +261,7 @@ def test_load_names_the_torch_backward_once_per_run_on_rank_0(monkeypatch, caplo
     assert len(warned) == (1 if warns else 0)
     if warns:
         assert "fla #640" in warned[0] and "3.7.1" in warned[0] and triton.__version__ in warned[0]
-        assert "runs that kernel in torch" in warned[0] and "FLA_DISABLE_BACKEND_DISPATCH" not in warned[0]
+        assert "runs Halo's own kernel in its place" in warned[0] and "FLA_DISABLE_BACKEND_DISPATCH" not in warned[0]
 
 
 def test_load_says_the_backward_will_raise_when_flas_dispatch_is_disabled(monkeypatch, caplog):
@@ -273,7 +273,7 @@ def test_load_says_the_backward_will_raise_when_flas_dispatch_is_disabled(monkey
         finalization._warn_on_torch_gated_backward(_gated_delta_model())
     (warned,) = [record.getMessage() for record in caplog.records]
     assert "FLA_DISABLE_BACKEND_DISPATCH=1 bypasses" in warned and "raises: unset it" in warned
-    assert "runs that kernel in torch" not in warned
+    assert "runs Halo's own kernel in its place" not in warned
 
 
 @pytest.mark.parametrize(
@@ -304,7 +304,7 @@ def test_load_names_the_torch_backward_for_rings_lightning_attention(
     warned = [record.getMessage() for record in caplog.records if record.name == finalization.__name__]
     assert len(warned) == (1 if warns else 0)
     if warns:
-        assert "fla #640" in warned[0] and "runs that kernel in torch" in warned[0]
+        assert "fla #640" in warned[0] and "runs Halo's own kernel in its place" in warned[0]
 
 
 def _rounded_call(seed: int) -> dict:

@@ -82,6 +82,8 @@ Every grad norm was finite. The folded save of a 20-step LoRA run equals a fold 
 
 `apply_nemotron_h_patches` (`halo/models/families/nemotron_h.py`) replaces upstream's module-level scan and leaves the mixer's forward in place:
 
+- **FLA scan.** On CUDA a scan with no state in or out, every training row, runs as fla's `chunk_simple_gla`: `q = C` and `k = B` repeated per head, `v = dt x`, `g = A dt`, scale 1, plus `D x`, with `dt` rounded as the per-group scan rounds it. A packed row goes through flattened with `cu_seqlens`, so each document starts from a zero state and equals itself alone exactly. fla runs its fp32 dots at TF32: against the per-group scan the output moves by 4e-4 and the gradients by up to 3e-3, while both scans sit 3.9e-3 from an fp64 recurrence, set by the bf16 `dt`. `TRITON_F32_DEFAULT=tf32x3` takes every fp32 dot of the scan near fp32. `HALO_NEMOTRON_FLA_SCAN=0` keeps the per-group scan, which a cached state always takes.
+- **Hopper backward.** Where fla refuses its gated `chunk_bwd_dqkwg` (SM90 under Triton 3.4.0 to 3.7.0, [Qwen3.5](qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)), the backward runs `halo/kernels/ssd_dqkwg.py`, fla's kernel with the transposed score gradient built as its own dot. At this layer's shapes its error against fp64 equals fla's own kernel's, 1.1e-3 to 1.5e-3 from fp32 inputs and 2.9e-3 from bf16, also under strong decay.
 - **Per-group scan.** A group's heads share B and C, which upstream copies per head. The output matches upstream's to 1e-7. On one layer and one GPU at 8,192 tokens it takes 31.8 ms against 34.7 ms and 5.23 GiB of scan memory against 8.29 GiB, by arithmetic about 1.05× faster over a step. Autocast is off inside it, as it would run this fp32 body in bf16.
 - **Documents.** A row holding several documents scans each from a zero state, with its chunks counted from its first token. Documents share a padded batch while it costs at most 1.25× their tokens.
 - **No fused kernel.** The patch pins `mamba2_split_conv1d_scan_combined` off, so a later `mamba-ssm` install cannot read `in_proj` and `out_proj` past their adapters or refuse `seq_idx`.
@@ -101,7 +103,18 @@ The conv runs `causal_conv1d`, which takes `seq_idx` on CUDA. Under reentrant ch
 
 ![A forward and backward at EP8 and 8,192 tokens per rank, split by block kind: Super VL takes 2.54 s at 3,226 tok/s per rank, 64.8% Mamba and 32.6% MoE; Lightning takes 0.766 s at 10,694 tok/s per rank, 58.0% Mamba and 36.2% MoE; attention and the head take the rest](../assets/benchmarks/nemotron_block_time.png)
 
-At 8,192 the Mamba layers take 64.8% of that step, MoE 32.6%, attention 1.6% and the head 1.0%. The scan runs in fp32, and a full-precision fp32 GEMM runs at about 69 TFLOP/s against about 1,400 TFLOP/s sustained in bf16 (measured on one B300, [GPU Training Theory, The arithmetic rate](../reference/gpu-training-theory.md#the-arithmetic-rate)). No native scan kernel ships. TF32 would take the step to 1.13× of upstream's body at 3e-4 output error per layer, and stays off. MFU costs a Mamba layer by its parameters (`6N`), with no term for the scan, so a low MFU here means the scan. A whole training step adds the optimizer and the reduce: [Memory](#memory) gives those rates.
+At 8,192 the Mamba layers take 64.8% of that step, MoE 32.6%, attention 1.6% and the head 1.0%. The scan runs in fp32, and a full-precision fp32 GEMM runs at about 69 TFLOP/s against about 1,400 TFLOP/s sustained in bf16 (measured on one B300, [GPU Training Theory, The arithmetic rate](../reference/gpu-training-theory.md#the-arithmetic-rate)). These figures are the per-group scan's. The FLA scan runs the same dots at TF32 in fla's chunked kernels. On 8× H200, `nemotron-3.5-lightning-sft-ep8` at 3 repeats a side, it trains against the per-group scan at:
+
+| Tokens | tok/s per GPU, batch 1 | Largest batch | tok/s per GPU, largest batch |
+|---:|---:|---:|---:|
+| 1,024 | 1.09× | 32 | 1.40× |
+| 2,048 | 1.14× | 20 | 1.40× |
+| 4,096 | 1.32× | 11 | 1.40× |
+| 8,192 | 1.36× | 6 | 1.41× |
+| 16,384 | 1.39× | 3 | 1.41× |
+| 32,768 | 1.39× | 1 | 1.39× |
+
+Every point passed the row's loss checks, and none took more memory. Layer for layer, forward and backward, it runs 1.8× the per-group scan at 1,024 tokens and 3.0× at 32,768. MFU costs a Mamba layer by its parameters (`6N`), with no term for the scan, so a low MFU here means the scan. A whole training step adds the optimizer and the reduce: [Memory](#memory) gives those rates.
 
 ## EP layer
 

@@ -227,6 +227,31 @@ def test_documents_of_several_rows_stay_on_their_rows():
         assert _rel(documents[row : row + 1], alone) < _EXACT
 
 
+def test_the_flattened_rows_bound_each_document():
+    """fla's simple GLA scans the rows flattened into one, so a document's bounds run on across rows."""
+    rows = ((9, 15), (24,), (3, 3, 18))
+    on_device, on_host = nemotron_h._resolve_cu_seqlens(torch.cat([_seq_idx(row) for row in rows]))
+    assert on_host.tolist() == [0, 9, 24, 48, 51, 54, 72]
+    assert on_host.device.type == "cpu" and torch.equal(on_device.cpu(), on_host)
+
+
+@pytest.mark.parametrize(("raw", "on"), [(None, True), ("1", True), ("0", False), ("off", False)])
+def test_the_fla_scan_is_on_unless_turned_off(monkeypatch, raw, on):
+    if raw is None:
+        monkeypatch.delenv("HALO_NEMOTRON_FLA_SCAN", raising=False)
+    else:
+        monkeypatch.setenv("HALO_NEMOTRON_FLA_SCAN", raw)
+    assert nemotron_h.uses_fla_mamba_scan() is on
+
+
+def test_a_cpu_row_keeps_the_grouped_body(monkeypatch):
+    """fla's kernels are Triton: off CUDA the scan stays on the torch body whatever the flag says."""
+    monkeypatch.setenv("HALO_NEMOTRON_FLA_SCAN", "1")
+    monkeypatch.setattr(nemotron_h, "_fla_chunk_scan", lambda *args, **kwargs: pytest.fail("fla's scan ran on CPU"))
+    inputs = _scan_inputs(1, 24)
+    nemotron_h._document_chunk_scan(**inputs, **_scan_arguments())
+
+
 def test_a_row_of_one_document_takes_no_layout(monkeypatch):
     """The markers a one-document row carries change nothing, and cost it no split and stack."""
     monkeypatch.setattr(nemotron_h, "_scan_documents", lambda *_a, **_k: pytest.fail("re-laid one document"))

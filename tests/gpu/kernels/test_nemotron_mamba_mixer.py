@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel, whose packed path and recompute only run
-here: documents equal themselves alone, each GC mode equals no GC, the grouped body equals upstream's, and the recompute
-stays under its per-token memory bar."""
+here: documents equal themselves alone, each GC mode equals no GC, the grouped body and the FLA scan equal upstream's,
+and the recompute stays under its per-token memory bar."""
 
 import functools
 import statistics
@@ -12,12 +12,15 @@ from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels.fla_launch import apply_fla_launch_options
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import NEMOTRON_H_RELEASE_TEXT_CONFIG
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
 from tests.common.rank_log import log
+
+_uses_fla_mamba_scan = nemotron_h.uses_fla_mamba_scan
 
 _LAYER = 0
 _SEED = 1234
@@ -34,6 +37,9 @@ _IN_PROJ_SCALE = 50.0
 _ISOLATED = 2e-2
 _CROSSED = 1e-1
 _FP32_SCAN = 1e-5
+# fla's fp32 dots run at TF32 (10 mantissa bits) beside the torch body's fp32.
+_FLA_SCAN_OUTPUT = 2e-3
+_FLA_SCAN_GRAD = 1e-2
 _GC_GRAD_REL = 5e-3
 # Peak net of the block's gradients, reentrant recompute, with the per-group scan.
 _RECOMPUTE_MB_PER_TOKEN = 0.85
@@ -125,8 +131,26 @@ def test_upstreams_scan_refuses_the_marker(device: torch.device, stock_scan, sto
         nemotron_modeling.mamba2_split_conv1d_scan_combined = patched_fused
 
 
-def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> None:
-    """On the kernel's fp32 path, where the CPU suite cannot reach a GEMM: output and gradients."""
+def test_the_fla_scan_runs(device: torch.device) -> None:
+    """A training row, packed or not, runs on fla's simple GLA unless ``HALO_NEMOTRON_FLA_SCAN`` turns it off."""
+    lengths = _DOCUMENTS["even"]
+    for fla in (True, False):
+        nemotron_h.uses_fla_mamba_scan = lambda fla=fla: fla
+        try:
+            for kwargs in ({}, {"seq_idx": _seq_idx(lengths, device)}):
+                names = _graph_names(_block(device)(_hidden(sum(lengths), device), **kwargs))
+                ran = any("ChunkSimpleGLA" in name for name in names)
+                assert ran is fla, (
+                    f"HALO_NEMOTRON_FLA_SCAN={int(fla)}, {sorted(kwargs)}: fla's scan in the graph is {ran}"
+                )
+        finally:
+            nemotron_h.uses_fla_mamba_scan = _uses_fla_mamba_scan
+
+
+def test_the_scan_equals_upstreams(device: torch.device, stock_scan, fla: bool) -> None:
+    """On the kernel's fp32 path, where the CPU suite cannot reach a GEMM: output and gradients, the grouped body to fp32
+    rounding and the FLA scan to TF32's."""
+    output_bar, grad_bar = (_FLA_SCAN_OUTPUT, _FLA_SCAN_GRAD) if fla else (_FP32_SCAN, _FP32_SCAN)
     block = _block(device)
     captured: dict[str, torch.Tensor] = {}
     scan = nemotron_modeling.mamba2_chunk_scan
@@ -144,16 +168,21 @@ def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> 
         nemotron_modeling.mamba2_chunk_scan = scan
     A, kwargs = captured.pop("arguments")
     results = []
+    nemotron_h.uses_fla_mamba_scan = lambda: fla
     for function in (stock_scan, nemotron_h._document_chunk_scan):
         # At fp32, where a leaf's stored gradient keeps what the body computed.
         inputs = {key: value.float().requires_grad_(True) for key, value in captured.items()}
         output = function(**inputs, A=A, **kwargs)
         output.float().pow(2).sum().backward()
         results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
+    nemotron_h.uses_fla_mamba_scan = _uses_fla_mamba_scan
     (upstream, upstream_grads), (ours, grads) = results
-    assert max_abs_rel_err(ours, upstream) <= _FP32_SCAN
-    for key, upstream_grad in upstream_grads.items():
-        assert fro_rel_err(grads[key], upstream_grad) <= _FP32_SCAN, key
+    output_error = max_abs_rel_err(ours, upstream)
+    grad_errors = {key: fro_rel_err(grads[key], upstream_grad) for key, upstream_grad in upstream_grads.items()}
+    log(f"  fla={fla}: output {output_error:.2e}, " + ", ".join(f"{k} {e:.2e}" for k, e in grad_errors.items()))
+    assert output_error <= output_bar, f"output {output_error:.2e} over {output_bar:.0e}"
+    for key, error in grad_errors.items():
+        assert error <= grad_bar, f"{key} gradient {error:.2e} over {grad_bar:.0e}"
 
 
 def _checkpointed(block, use_reentrant: bool | None):
@@ -223,6 +252,8 @@ def run(ctx):
     stock_scan = nemotron_modeling.mamba2_chunk_scan
     stock_fused = nemotron_modeling.mamba2_split_conv1d_scan_combined
     apply_nemotron_h_patches()
+    # As every model load does: on Hopper the FLA scan's backward needs Halo's gated kernel.
+    apply_fla_launch_options()
     device = ctx.device
     checks: dict[str, bool] = {}
     record_check(checks, "the_conv_kernel_runs", lambda: test_the_conv_kernel_runs(device))
@@ -237,9 +268,13 @@ def run(ctx):
         "upstreams_scan_refuses_the_marker",
         lambda: test_upstreams_scan_refuses_the_marker(device, stock_scan, stock_fused),
     )
-    record_check(
-        checks, "the_grouped_body_equals_upstreams", lambda: test_the_grouped_body_equals_upstreams(device, stock_scan)
-    )
+    record_check(checks, "the_fla_scan_runs", lambda: test_the_fla_scan_runs(device))
+    for fla in (False, True):
+        record_check(
+            checks,
+            f"the_{'fla_scan' if fla else 'grouped_body'}_equals_upstreams",
+            functools.partial(test_the_scan_equals_upstreams, device, stock_scan, fla),
+        )
     for use_reentrant in (True, False):
         for name, lengths in (("whole_row", None), ("documents", _DOCUMENTS["even"])):
             record_check(
