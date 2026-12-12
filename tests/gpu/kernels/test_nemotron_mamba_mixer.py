@@ -37,7 +37,8 @@ _IN_PROJ_SCALE = 50.0
 _ISOLATED = 2e-2
 _CROSSED = 1e-1
 _FP32_SCAN = 1e-5
-# fla's fp32 dots run at TF32 (10 mantissa bits) beside the torch body's fp32.
+# fla's fp32 dots run at TF32 (10 mantissa bits) beside the torch body's fp32: relative L2, as an element's own
+# error under TF32 tracks its operands' size rather than its own.
 _FLA_SCAN_OUTPUT = 2e-3
 _FLA_SCAN_GRAD = 1e-2
 _GC_GRAD_REL = 5e-3
@@ -177,7 +178,7 @@ def test_the_scan_equals_upstreams(device: torch.device, stock_scan, fla: bool) 
         results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
     nemotron_h.uses_fla_mamba_scan = _uses_fla_mamba_scan
     (upstream, upstream_grads), (ours, grads) = results
-    output_error = max_abs_rel_err(ours, upstream)
+    output_error = (fro_rel_err if fla else max_abs_rel_err)(ours, upstream)
     grad_errors = {key: fro_rel_err(grads[key], upstream_grad) for key, upstream_grad in upstream_grads.items()}
     log(f"  fla={fla}: output {output_error:.2e}, " + ", ".join(f"{k} {e:.2e}" for k, e in grad_errors.items()))
     assert output_error <= output_bar, f"output {output_error:.2e} over {output_bar:.0e}"

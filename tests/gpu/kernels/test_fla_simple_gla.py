@@ -13,6 +13,7 @@ import torch
 from fla.ops.simple_gla import chunk_simple_gla, fused_recurrent_simple_gla
 from fla.ops.simple_gla.naive import naive_recurrent_simple_gla
 
+from halo.kernels.fla_launch import apply_fla_launch_options
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import cos_sim, fro_rel_err, max_abs_rel_err
 from tests.common.rank_log import log
@@ -117,6 +118,8 @@ def run(ctx) -> dict:
     # An empty cache, as on a node's first run. Triton reads it at first launch.
     os.environ["TRITON_CACHE_DIR"] = os.path.join(ctx.cache_dir, "triton")
     torch.cuda.set_device(ctx.device)
+    # As every model load does: on Hopper the backward runs Halo's gated kernel where fla refuses its own.
+    apply_fla_launch_options()
     leaves = _inputs(ctx.device)
     packed_reference = _reference(leaves, CU_SEQLENS)
     log("\n--- packed row ---")
