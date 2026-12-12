@@ -77,3 +77,7 @@ def test_fla_tries_it_after_tilelang_and_before_the_torch_backward():
 def test_calls_it_does_not_cover_are_refused(extra):
     with pytest.raises(ValueError, match="per-token gate only"):
         chunk_bwd_dqkwg_ssd(**(_call() | extra))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

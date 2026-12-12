@@ -1,15 +1,8 @@
-"""fla's gated ``chunk_bwd_dqkwg`` (per-token gate ``g``, no delta-rule ``w``) as a Triton kernel that Hopper compiles
-correctly under Triton in [3.4, 3.7.1).
-
-fla's kernel computes the intra-chunk score gradient ``ds = do @ v^T`` once and feeds ``tl.trans(ds)`` to the ``dk``
-dot. ``ds`` is a dot result, held in the wgmma accumulator layout; Triton 3.4+ on SM90 emits wrong code for the
-transpose of a tensor in that layout, which corrupts ``dk`` and through it ``dg`` (fla #640, root cause in fla PR #826).
-This kernel never transposes a dot result: it accumulates ``ds^T = v @ do^T`` as a second dot from the loaded tiles,
-which costs one ``[BT, BV] x [BV, BT]`` product per value block, and applies the transposed causal mask and gate to it.
-
-Derived from fla-org/flash-linear-attention (MIT), ``fla/ops/common/chunk_o.py`` at v0.6.0. Registered as an fla
-backend ahead of Halo's torch replacement (``gated_delta_backward.py``), so ``chunk_simple_gla``'s backward reaches it
-with no change to fla."""
+"""fla's gated ``chunk_bwd_dqkwg`` (per-token gate, no delta-rule ``w``) as a Triton kernel Hopper compiles correctly
+under Triton 3.4 to 3.7.0: it builds ``ds^T = v @ do^T`` as its own dot instead of transposing the ``ds`` dot result,
+whose wgmma-layout transpose SM90 miscompiles (fla #640, root cause in fla PR #826). Derived from
+fla-org/flash-linear-attention (MIT), ``fla/ops/common/chunk_o.py`` at v0.6.0, and registered as an fla backend ahead
+of Halo's torch replacement."""
 
 import torch
 import triton
