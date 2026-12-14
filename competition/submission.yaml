@@ -107,7 +107,7 @@ optimization:
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft, revision 8049631c405ae6576f93f445c6b8166f76f5505a"
   dataset_reason: "The reference row nemotron-3.5-lightning-sft-ep8 pins this dataset, and the kit refuses other data."
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/Mr_ck__/status/2132354651337199980"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
